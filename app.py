@@ -1677,24 +1677,81 @@ def generate_bot_response(message, customer_name=None, customer_email=None,
     return reply, transfer
 
 
+def fetch_all_conversation_messages(account_id, conversation_id, headers=None,
+                                    not_before=None, max_messages=500):
+    """Fetch messages in a Chatwoot conversation, paginating backwards.
+
+    Chatwoot's messages endpoint returns only ~20 messages per page (newest
+    first) and paginates via a `before=<oldest message id seen>` query param.
+    A single unpaginated call therefore silently drops everything older than
+    the last page. This loops until the conversation is exhausted, until the
+    oldest message on a page predates the optional `not_before` epoch cutoff,
+    or until `max_messages` is collected (a safety cap so a huge thread can't
+    hang the request). Returns raw message dicts sorted chronologically.
+    """
+    if headers is None:
+        headers = {"api_access_token": CHATWOOT_USER_TOKEN}
+    url = f"{CHATWOOT_URL}/api/v1/accounts/{account_id}/conversations/{conversation_id}/messages"
+
+    collected = {}
+    before = None
+    while len(collected) < max_messages:
+        params = {}
+        if before is not None:
+            params["before"] = before
+        resp = http_requests.get(url, headers=headers, params=params, timeout=10)
+        resp.raise_for_status()
+        page = resp.json().get("payload", [])
+        if not page:
+            break
+
+        page_ids = [m.get("id") for m in page if m.get("id") is not None]
+        for m in page:
+            mid = m.get("id")
+            if mid is not None:
+                collected[mid] = m
+
+        oldest_id = min(page_ids) if page_ids else None
+        # Guard against a server that ignores `before` or repeats a page —
+        # if we didn't advance to older ids, stop rather than loop forever.
+        if oldest_id is None or (before is not None and oldest_id >= before):
+            break
+
+        # Once the oldest message on this page predates the cutoff, this page
+        # already captured everything at/after it, so we can stop.
+        if not_before is not None:
+            oldest_created = min(
+                (m.get("created_at") for m in page if m.get("created_at") is not None),
+                default=None,
+            )
+            if oldest_created is not None and oldest_created < not_before:
+                break
+
+        before = oldest_id
+
+    messages = list(collected.values())
+    messages.sort(key=lambda m: m.get("id", 0))
+    # A final page can overshoot the cap by up to its size; trim to the most
+    # recent `max_messages` so the cap is exact.
+    if len(messages) > max_messages:
+        messages = messages[-max_messages:]
+    return messages
+
+
 def fetch_conversation_messages(account_id, conversation_id):
     """Fetch prior messages in this Chatwoot conversation.
 
     Returns a list of Claude-style message dicts:
       [{"role": "user", "content": "..."}, {"role": "assistant", "content": "..."}, ...]
     """
-    url = f"{CHATWOOT_URL}/api/v1/accounts/{account_id}/conversations/{conversation_id}/messages"
-    headers = {"api_access_token": CHATWOOT_USER_TOKEN}
     try:
-        resp = http_requests.get(url, headers=headers, timeout=10)
-        resp.raise_for_status()
-        payload = resp.json().get("payload", [])
+        # Already sorted chronologically (oldest first). Cap the bot's context
+        # at the most recent 30 messages to bound token cost on long threads.
+        payload = fetch_all_conversation_messages(
+            account_id, conversation_id, max_messages=30)
     except Exception as e:
         logging.warning("Failed to fetch conversation history: %s", e)
         return []
-
-    # Chatwoot messages come newest-first; reverse to chronological
-    payload.sort(key=lambda m: m.get("id", 0))
 
     messages = []
     for msg in payload:
@@ -2501,6 +2558,20 @@ def review_messages():
     after = request.args.get("after", "")  # ISO date string
     account_id = CHATWOOT_ACCOUNT_ID
 
+    # Translate the `after` filter into an epoch cutoff so we can stop
+    # paginating a conversation's history once we pass it. Subtract a 1-day
+    # buffer to absorb any timezone skew between the naive `after` string and
+    # Chatwoot's UTC `created_at` epochs — the exact per-message filter below
+    # still applies, this only bounds how far back we page.
+    not_before = None
+    if after:
+        try:
+            after_dt = datetime.fromisoformat(
+                after.replace("Z", "+00:00").replace("+00:00", ""))
+            not_before = (after_dt - datetime(1970, 1, 1)).total_seconds() - 86400
+        except Exception:
+            not_before = None
+
     # Fetch conversations from Chatwoot (sorted newest first)
     # status=all so resolved conversations stay visible in review (default is open only)
     params = {"page": page, "status": "all"}
@@ -2525,17 +2596,13 @@ def review_messages():
         contact_email = (conv_sender.get("email") or "").strip() or None
         contact_phone = (conv_sender.get("phone_number") or "").strip() or None
 
-        # Fetch messages for this conversation
-        msgs_url = f"{CHATWOOT_URL}/api/v1/accounts/{account_id}/conversations/{conv_id}/messages"
+        # Fetch messages for this conversation (paginated back to the cutoff so
+        # long threads don't get truncated to just their latest ~20 messages).
         try:
-            msgs_resp = http_requests.get(msgs_url, headers=headers, timeout=10)
-            msgs_resp.raise_for_status()
-            messages = msgs_resp.json().get("payload", [])
+            messages = fetch_all_conversation_messages(
+                account_id, conv_id, headers=headers, not_before=not_before)
         except Exception:
             continue
-
-        # Sort chronologically
-        messages.sort(key=lambda m: m.get("id", 0))
 
         # Find bot responses: private whispers (drafts) or outgoing from bot
         for i, msg in enumerate(messages):
