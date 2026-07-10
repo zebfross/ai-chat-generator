@@ -1043,8 +1043,15 @@ def _lookup_user_info(email: str = None, phone: str = None) -> dict | None:
         )
         if resp.ok:
             return resp.json()
+        # A 404 is a legitimate "user not found"; anything else is unexpected.
+        if resp.status_code != 404:
+            logging.warning(
+                "_lookup_user_info: unexpected HTTP %s for email=%s phone=%s",
+                resp.status_code, email, phone)
     except Exception:
-        pass
+        # Don't swallow silently — this masqueraded as "no user found" for
+        # months. logging.exception reaches Sentry via the LoggingIntegration.
+        logging.exception("_lookup_user_info error")
     return None
 
 
