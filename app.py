@@ -248,6 +248,10 @@ def _log(event: str, **payload):
         logging.info(json.dumps({"event": event, "log_error": str(e)}))
 
 
+import requests
+# Alias kept for the many call sites that use http_requests.*; both names refer
+# to the same module. Do not remove either — some functions call requests.* and
+# some call http_requests.*, and dropping one reintroduces a NameError at runtime.
 import requests as http_requests
 from anthropic import Anthropic
 from pinecone import Pinecone, ServerlessSpec
