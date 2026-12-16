@@ -1452,7 +1452,7 @@ def _get_online_agents() -> list:
     """Return list of agents with availability_status == 'online'."""
     try:
         url = f"{CHATWOOT_URL}/api/v1/accounts/{CHATWOOT_ACCOUNT_ID}/agents"
-        headers = {"api_access_token": CHATWOOT_USER_TOKEN}
+        headers = {"api-access-token": CHATWOOT_USER_TOKEN}
         resp = http_requests.get(url, headers=headers, timeout=10)
         resp.raise_for_status()
         agents = resp.json()
@@ -1524,7 +1524,7 @@ def _tool_create_task(tool_input: dict, conversation_id: int = None,
                 },
                 headers={
                     "Content-Type": "application/json",
-                    "api_access_token": CHATWOOT_USER_TOKEN,
+                    "api-access-token": CHATWOOT_USER_TOKEN,
                 },
                 timeout=10,
             )
@@ -1542,7 +1542,7 @@ def _toggle_conversation_open(account_id: int, conversation_id: int):
     )
     headers = {
         "Content-Type": "application/json",
-        "api_access_token": CHATWOOT_USER_TOKEN,
+        "api-access-token": CHATWOOT_USER_TOKEN,
     }
     try:
         resp = http_requests.post(url, json={"status": "open"}, headers=headers, timeout=10)
@@ -1701,7 +1701,7 @@ def fetch_all_conversation_messages(account_id, conversation_id, headers=None,
     hang the request). Returns raw message dicts sorted chronologically.
     """
     if headers is None:
-        headers = {"api_access_token": CHATWOOT_USER_TOKEN}
+        headers = {"api-access-token": CHATWOOT_USER_TOKEN}
     url = f"{CHATWOOT_URL}/api/v1/accounts/{account_id}/conversations/{conversation_id}/messages"
 
     collected = {}
@@ -1791,7 +1791,7 @@ def send_chatwoot_message(account_id, conversation_id, content):
     url = f"{CHATWOOT_URL}/api/v1/accounts/{account_id}/conversations/{conversation_id}/messages"
     headers = {
         "Content-Type": "application/json",
-        "api_access_token": CHATWOOT_BOT_TOKEN,
+        "api-access-token": CHATWOOT_BOT_TOKEN,
     }
     payload = {"content": content}
     resp = http_requests.post(url, json=payload, headers=headers, timeout=10)
@@ -1804,7 +1804,7 @@ def send_chatwoot_private_message(account_id, conversation_id, content):
     url = f"{CHATWOOT_URL}/api/v1/accounts/{account_id}/conversations/{conversation_id}/messages"
     headers = {
         "Content-Type": "application/json",
-        "api_access_token": CHATWOOT_USER_TOKEN,
+        "api-access-token": CHATWOOT_USER_TOKEN,
     }
     payload = {"content": content, "private": True}
     resp = http_requests.post(url, json=payload, headers=headers, timeout=10)
@@ -2236,7 +2236,7 @@ def _taskbot_add_label(account_id: int, conversation_id: int, label: str):
     """Add a label to a conversation, preserving existing labels."""
     try:
         url = f"{CHATWOOT_URL}/api/v1/accounts/{account_id}/conversations/{conversation_id}/labels"
-        headers = {"Content-Type": "application/json", "api_access_token": CHATWOOT_USER_TOKEN}
+        headers = {"Content-Type": "application/json", "api-access-token": CHATWOOT_USER_TOKEN}
         resp = http_requests.get(url, headers=headers, timeout=10)
         existing = resp.json().get("payload", []) if resp.ok else []
         if label not in existing:
@@ -2250,7 +2250,7 @@ def _taskbot_remove_label(account_id: int, conversation_id: int, label: str):
     """Remove a label from a conversation if present."""
     try:
         url = f"{CHATWOOT_URL}/api/v1/accounts/{account_id}/conversations/{conversation_id}/labels"
-        headers = {"Content-Type": "application/json", "api_access_token": CHATWOOT_USER_TOKEN}
+        headers = {"Content-Type": "application/json", "api-access-token": CHATWOOT_USER_TOKEN}
         resp = http_requests.get(url, headers=headers, timeout=10)
         existing = resp.json().get("payload", []) if resp.ok else []
         if label in existing:
@@ -2264,7 +2264,7 @@ def _taskbot_set_priority(account_id: int, conversation_id: int, priority: str):
     """Set priority on a conversation."""
     try:
         url = f"{CHATWOOT_URL}/api/v1/accounts/{account_id}/conversations/{conversation_id}"
-        headers = {"Content-Type": "application/json", "api_access_token": CHATWOOT_USER_TOKEN}
+        headers = {"Content-Type": "application/json", "api-access-token": CHATWOOT_USER_TOKEN}
         http_requests.patch(url, json={"priority": priority}, headers=headers, timeout=10)
     except Exception:
         logging.exception("[TASKBOT] Error setting priority")
@@ -2587,7 +2587,7 @@ def review_messages():
     # status=all so resolved conversations stay visible in review (default is open only)
     params = {"page": page, "status": "all"}
     url = f"{CHATWOOT_URL}/api/v1/accounts/{account_id}/conversations"
-    headers = {"api_access_token": CHATWOOT_USER_TOKEN}
+    headers = {"api-access-token": CHATWOOT_USER_TOKEN}
 
     try:
         resp = http_requests.get(url, headers=headers, params=params, timeout=15)
