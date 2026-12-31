@@ -986,7 +986,14 @@ def vseebox_webhook():
         return jsonify({"error": "missing conversation id"}), 400
 
     # A human owns the chat (assigned or labeled) — stay out of the way.
-    if conversation.get("assignee") or conversation.get("assignee_id"):
+    meta = conversation.get("meta") or {}
+    assignee = (
+        conversation.get("assignee")
+        or conversation.get("assignee_id")
+        or meta.get("assignee")
+        or meta.get("assignee_id")
+    )
+    if assignee:
         return jsonify({"status": "ignored", "reason": "assigned to agent"}), 200
     labels = conversation.get("labels") or []
     if isinstance(labels, list):

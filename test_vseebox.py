@@ -97,12 +97,16 @@ class VSeeBoxBotTests(unittest.TestCase):
         self.assertEqual(resp.status_code, 403)
 
     def test_ignores_assigned_conversation(self):
-        resp = self.client.post(
-            "/vseebox/webhook?secret=s3cret",
-            json=self.payload(conversation={"id": 55, "assignee": {"id": 42}}),
-        )
-        self.assertEqual(resp.status_code, 200)
-        self.assertEqual(resp.get_json()["reason"], "assigned to agent")
+        for conversation in (
+            {"id": 55, "assignee": {"id": 42}},
+            {"id": 55, "meta": {"assignee": {"id": 42, "name": "Zeb"}}},
+        ):
+            resp = self.client.post(
+                "/vseebox/webhook?secret=s3cret",
+                json=self.payload(id=102, conversation=conversation),
+            )
+            self.assertEqual(resp.status_code, 200)
+            self.assertEqual(resp.get_json()["reason"], "assigned to agent")
 
     def test_tool_call_then_reply(self):
         fake = FakeAnthropic(
