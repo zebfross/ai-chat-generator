@@ -1,9 +1,10 @@
 """Watch on vSeeBox support bot for Chatwoot.
 
 Chatwoot sends incoming website-chat messages to POST /vseebox/webhook. The
-bot fetches the conversation history, asks Claude to answer with tools backed
-by the site's public read-only API, sends the reply back through the Chatwoot
-API, and hands the conversation to a human when needed.
+bot fetches the conversation history, asks an OpenCode Go model (OpenAI-
+compatible chat completions) to answer with tools backed by the site's public
+read-only API, sends the reply back through the Chatwoot API, and hands the
+conversation to a human when needed.
 
 Environment:
   VSEEBOX_CHATWOOT_ACCOUNT_ID   Chatwoot account for Watch on vSeeBox (required)
@@ -11,7 +12,9 @@ Environment:
   CHATWOOT_USER_TOKEN           Human/admin token used to read history and hand off
   VSEEBOX_WEBHOOK_SECRET        Shared secret appended to the AgentBot webhook URL
   VSEEBOX_HANDOFF_AGENT_ID      Chatwoot user id to assign on handoff (optional)
-  VSEEBOX_ANTHROPIC_MODEL       Claude model (default: claude-sonnet-4-6)
+  VSEEBOX_LLM_API_KEY           OpenCode Go API key (also reads OPENCODE_API_KEY)
+  VSEEBOX_LLM_BASE_URL          Default: https://opencode.ai/inference/go/openai/v1
+  VSEEBOX_LLM_MODEL             Default: deepseek-v4.1-flash
   VSEEBOX_API_BASE              Site base URL (default: https://watchonvseebox.com)
 """
 
@@ -28,12 +31,12 @@ from zoneinfo import ZoneInfo
 
 import requests
 from flask import Blueprint, jsonify, request
-from anthropic import Anthropic
 
 vseebox_bp = Blueprint("vseebox", __name__)
 
 DEFAULT_API_BASE = "https://watchonvseebox.com"
-DEFAULT_MODEL = "claude-sonnet-4-6"
+DEFAULT_LLM_BASE_URL = "https://opencode.ai/inference/go/openai/v1"
+DEFAULT_MODEL = "deepseek-v4.1-flash"
 FALLBACK_REPLY = (
     "I'm having trouble answering that right now. I've flagged the chat for a "
     "human, so someone can follow up here."
@@ -44,8 +47,6 @@ MAX_TOOL_ROUNDS = 6
 
 ET = ZoneInfo("America/New_York")
 
-_anthropic_client = None
-_anthropic_key = None
 _seen_lock = threading.Lock()
 _seen_messages = OrderedDict()
 _conversation_locks = {}
@@ -79,17 +80,16 @@ def _bot_token():
     return _env("VSEEBOX_CHATWOOT_BOT_TOKEN")
 
 
+def _llm_base_url():
+    return _env("VSEEBOX_LLM_BASE_URL", DEFAULT_LLM_BASE_URL).rstrip("/")
+
+
+def _llm_api_key():
+    return _env("VSEEBOX_LLM_API_KEY") or _env("OPENCODE_API_KEY")
+
+
 def _model():
-    return _env("VSEEBOX_ANTHROPIC_MODEL", DEFAULT_MODEL)
-
-
-def _anthropic():
-    global _anthropic_client, _anthropic_key
-    key = _env("ANTHROPIC_API_KEY")
-    if _anthropic_client is None or _anthropic_key != key:
-        _anthropic_client = Anthropic(api_key=key)
-        _anthropic_key = key
-    return _anthropic_client
+    return _env("VSEEBOX_LLM_MODEL", DEFAULT_MODEL)
 
 
 def _site_get(path, params=None, timeout=15):
@@ -813,43 +813,125 @@ def _system_prompt():
     )
 
 
+def _openai_tools():
+    return [
+        {
+            "type": "function",
+            "function": {
+                "name": tool["name"],
+                "description": tool["description"],
+                "parameters": tool["input_schema"],
+            },
+        }
+        for tool in TOOLS
+    ]
+
+
+def _chat_session_id(account_id, conversation_id):
+    # OpenCode Go asks for a stable session id per conversation for routing
+    # and prompt caching. The Webhook's conversation id is account-scoped.
+    return f"wovb-{account_id}-{conversation_id}"
+
+
+def _parse_tool_arguments(raw):
+    if isinstance(raw, dict):
+        return raw
+    try:
+        parsed = json.loads(raw or "{}")
+        return parsed if isinstance(parsed, dict) else {}
+    except (TypeError, ValueError):
+        return {}
+
+
+def _llm_chat(messages, session_id):
+    api_key = _llm_api_key()
+    if not api_key:
+        raise RuntimeError("OpenCode Go API key is not configured")
+    payload = {
+        "model": _model(),
+        "messages": messages,
+        "tools": _openai_tools(),
+        "tool_choice": "auto",
+        "max_tokens": 900,
+        "temperature": 0.3,
+    }
+    resp = requests.post(
+        _llm_base_url() + "/chat/completions",
+        headers={
+            "Authorization": "Bearer " + api_key,
+            "Content-Type": "application/json",
+            "x-opencode-session": session_id,
+            "User-Agent": "WatchOnVSeeBoxChat/1.0",
+        },
+        json=payload,
+        timeout=60,
+    )
+    if resp.status_code >= 400:
+        try:
+            detail = (resp.json().get("error") or {}).get("message") or resp.text[:300]
+        except Exception:  # noqa: BLE001
+            detail = resp.text[:300]
+        raise RuntimeError(f"OpenCode Go API error {resp.status_code}: {detail}")
+    data = resp.json()
+    choice = (data.get("choices") or [{}])[0]
+    usage = (data.get("usage") or {}).get("opencode") or {}
+    logging.info(
+        "vseebox llm model=%s session=%s finish=%s allowance=%s",
+        data.get("model"),
+        session_id,
+        choice.get("finish_reason"),
+        usage.get("allowance"),
+    )
+    return data
+
+
 def _run_model(messages, account_id, conversation_id):
-    client = _anthropic()
     transfer_requested = False
     transfer_reason = ""
-    system = _system_prompt()
+    chat = [{"role": "system", "content": _system_prompt()}]
+    for message in messages:
+        if message.get("role") in ("user", "assistant") and isinstance(
+            message.get("content"), str
+        ):
+            chat.append(
+                {"role": message["role"], "content": message["content"]}
+            )
+    session_id = _chat_session_id(account_id, conversation_id)
 
     for _round in range(MAX_TOOL_ROUNDS):
-        response = client.messages.create(
-            model=_model(),
-            system=system,
-            messages=messages,
-            tools=TOOLS,
-            max_tokens=1024,
-            temperature=0.3,
-        )
-        blocks = list(response.content)
-        text = "\n".join(
-            getattr(block, "text", "")
-            for block in blocks
-            if getattr(block, "type", None) == "text"
-        ).strip()
-        tool_uses = [b for b in blocks if getattr(b, "type", None) == "tool_use"]
-        if not tool_uses:
-            return text or FALLBACK_REPLY, transfer_requested, transfer_reason
+        data = _llm_chat(chat, session_id)
+        choices = data.get("choices") or []
+        if not choices:
+            return FALLBACK_REPLY, True, "empty model response"
+        message = choices[0].get("message") or {}
+        content = (message.get("content") or "").strip()
+        tool_calls = message.get("tool_calls") or []
+        if not tool_calls:
+            return content or FALLBACK_REPLY, transfer_requested, transfer_reason
 
-        tool_results = []
-        for block in tool_uses:
-            name = getattr(block, "name", "")
-            tool_input = getattr(block, "input", {}) or {}
+        assistant = {
+            "role": "assistant",
+            "content": message.get("content") or "",
+            "tool_calls": tool_calls,
+        }
+        # DeepSeek reasoning models may return reasoning_content alongside
+        # tool calls; preserving it keeps the tool loop within one turn.
+        if message.get("reasoning_content"):
+            assistant["reasoning_content"] = message["reasoning_content"]
+        chat.append(assistant)
+        for call in tool_calls:
+            function = call.get("function") or {}
+            name = str(function.get("name") or "")
+            tool_input = _parse_tool_arguments(function.get("arguments"))
             result = _execute_tool(name, tool_input)
             if name == "transfer_to_agent":
                 transfer_requested = True
                 transfer_reason = str(tool_input.get("reason") or "")
-            tool_results.append(
+            chat.append(
                 {
-                    "type": "tool_result",
-                    "tool_use_id": block.id,
+                    "role": "tool",
+                    "tool_call_id": call.get("id", ""),
+                    "name": name,
                     "content": result,
                 }
             )
@@ -860,8 +942,6 @@ def _run_model(messages, account_id, conversation_id):
                 json.dumps(tool_input, default=str)[:300],
                 str(result)[:300],
             )
-        messages.append({"role": "assistant", "content": blocks})
-        messages.append({"role": "user", "content": tool_results})
 
     return FALLBACK_REPLY, True, "tool loop limit reached"
 

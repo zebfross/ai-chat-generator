@@ -1,12 +1,10 @@
 #!/usr/bin/env python3
 """Unit tests for the Watch on vSeeBox Chatwoot bot (no real API calls)."""
 
+import copy
 import os
 import unittest
-from types import SimpleNamespace
 from unittest.mock import patch
-
-os.environ.setdefault("ANTHROPIC_API_KEY", "test-key")
 
 from flask import Flask
 
@@ -27,19 +25,56 @@ class FakeResponse:
             raise RuntimeError(f"HTTP {self.status_code}")
 
 
-class FakeMessages:
+class FakeLLM:
+    """Stands in for _llm_chat: returns canned OpenAI-style completions."""
+
     def __init__(self, responses):
         self.responses = list(responses)
         self.calls = []
 
-    def create(self, **kwargs):
-        self.calls.append(kwargs)
+    def __call__(self, messages, session_id):
+        self.calls.append(
+            {"messages": copy.deepcopy(messages), "session_id": session_id}
+        )
         return self.responses.pop(0)
 
 
-class FakeAnthropic:
-    def __init__(self, responses):
-        self.messages = FakeMessages(responses)
+def tool_call_response(name, arguments, call_id="call_1", reasoning="thinking"):
+    return {
+        "model": "deepseek-v4.1-flash",
+        "choices": [
+            {
+                "finish_reason": "tool_calls",
+                "message": {
+                    "role": "assistant",
+                    "content": "",
+                    "reasoning_content": reasoning,
+                    "tool_calls": [
+                        {
+                            "id": call_id,
+                            "type": "function",
+                            "function": {
+                                "name": name,
+                                "arguments": arguments,
+                            },
+                        }
+                    ],
+                },
+            }
+        ],
+    }
+
+
+def text_response(text):
+    return {
+        "model": "deepseek-v4.1-flash",
+        "choices": [
+            {
+                "finish_reason": "stop",
+                "message": {"role": "assistant", "content": text},
+            }
+        ],
+    }
 
 
 class VSeeBoxBotTests(unittest.TestCase):
@@ -55,7 +90,7 @@ class VSeeBoxBotTests(unittest.TestCase):
                 "VSEEBOX_HANDOFF_AGENT_ID": "42",
                 "VSEEBOX_API_BASE": "https://watchonvseebox.com",
                 "VSEEBOX_WEBHOOK_ASYNC": "0",
-                "ANTHROPIC_API_KEY": "test-key",
+                "VSEEBOX_LLM_API_KEY": "test-key",
             },
             clear=False,
         )
@@ -109,28 +144,14 @@ class VSeeBoxBotTests(unittest.TestCase):
             self.assertEqual(resp.get_json()["reason"], "assigned to agent")
 
     def test_tool_call_then_reply(self):
-        fake = FakeAnthropic(
+        fake = FakeLLM(
             [
-                SimpleNamespace(
-                    stop_reason="tool_use",
-                    content=[
-                        SimpleNamespace(
-                            type="tool_use",
-                            id="toolu_1",
-                            name="search_titles",
-                            input={"q": "Inception", "type": "movie"},
-                        )
-                    ],
+                tool_call_response(
+                    "search_titles", '{"q": "Inception", "type": "movie"}'
                 ),
-                SimpleNamespace(
-                    stop_reason="end_turn",
-                    content=[
-                        SimpleNamespace(
-                            type="text",
-                            text="Yes — Inception (2010) is in the catalog. "
-                            "See https://watchonvseebox.com/movies/inception-2010/.",
-                        )
-                    ],
+                text_response(
+                    "Yes — Inception (2010) is in the catalog. "
+                    "See https://watchonvseebox.com/movies/inception-2010/."
                 ),
             ]
         )
@@ -177,7 +198,7 @@ class VSeeBoxBotTests(unittest.TestCase):
             posted.append((url, json, headers))
             return FakeResponse({"id": 1})
 
-        with patch.object(vc, "_anthropic", return_value=fake), patch.object(
+        with patch.object(vc, "_llm_chat", side_effect=fake), patch.object(
             vc.requests, "get", side_effect=fake_get
         ), patch.object(vc.requests, "post", side_effect=fake_post):
             resp = self.client.post(
@@ -186,9 +207,22 @@ class VSeeBoxBotTests(unittest.TestCase):
 
         self.assertEqual(resp.status_code, 200)
         self.assertEqual(resp.get_json()["status"], "accepted")
-        self.assertEqual(len(fake.messages.calls), 2)
-        self.assertIn("search_titles", [t["name"] for t in fake.messages.calls[0]["tools"]])
-        tool_result = fake.messages.calls[1]["messages"][-1]["content"][0]
+        self.assertEqual(len(fake.calls), 2)
+        self.assertEqual(fake.calls[0]["session_id"], "wovb-14-55")
+        self.assertEqual(fake.calls[0]["messages"][0]["role"], "system")
+        tool_names = [
+            t["function"]["name"] for t in vc._openai_tools()
+        ]
+        self.assertIn("search_titles", tool_names)
+        self.assertTrue(all(t["type"] == "function" for t in vc._openai_tools()))
+
+        second_messages = fake.calls[1]["messages"]
+        assistant = next(m for m in second_messages if m["role"] == "assistant")
+        self.assertEqual(assistant["tool_calls"][0]["id"], "call_1")
+        self.assertEqual(assistant["reasoning_content"], "thinking")
+        tool_result = second_messages[-1]
+        self.assertEqual(tool_result["role"], "tool")
+        self.assertEqual(tool_result["tool_call_id"], "call_1")
         self.assertIn("inception-2010", tool_result["content"])
         self.assertIn("Inception", tool_result["content"])
 
@@ -196,6 +230,33 @@ class VSeeBoxBotTests(unittest.TestCase):
         self.assertTrue(reply[0].endswith("/conversations/55/messages"))
         self.assertIn("Inception (2010)", reply[1]["content"])
         self.assertEqual(reply[2]["api-access-token"], "bot-token")
+
+    def test_llm_chat_uses_opencode_go_endpoint_and_session(self):
+        fake = FakeResponse(
+            {
+                "model": "deepseek-v4.1-flash",
+                "choices": [
+                    {
+                        "finish_reason": "stop",
+                        "message": {"role": "assistant", "content": "OK"},
+                    }
+                ],
+            }
+        )
+        with patch.object(vc.requests, "post", return_value=fake) as post:
+            result = vc._llm_chat([{"role": "user", "content": "hi"}], "wovb-14-55")
+
+        self.assertEqual(result["choices"][0]["message"]["content"], "OK")
+        args, kwargs = post.call_args
+        self.assertEqual(
+            args[0], "https://opencode.ai/inference/go/openai/v1/chat/completions"
+        )
+        self.assertEqual(kwargs["headers"]["Authorization"], "Bearer test-key")
+        self.assertEqual(kwargs["headers"]["x-opencode-session"], "wovb-14-55")
+        self.assertEqual(kwargs["headers"]["User-Agent"], "WatchOnVSeeBoxChat/1.0")
+        self.assertEqual(kwargs["json"]["model"], "deepseek-v4.1-flash")
+        self.assertEqual(kwargs["json"]["tool_choice"], "auto")
+        self.assertEqual(kwargs["json"]["tools"][0]["type"], "function")
 
     def test_offer_parsing(self):
         page = (
@@ -216,28 +277,13 @@ class VSeeBoxBotTests(unittest.TestCase):
         get.assert_called_once()
 
     def test_handoff_assigns_agent_and_marks_chat(self):
-        fake = FakeAnthropic(
+        fake = FakeLLM(
             [
-                SimpleNamespace(
-                    stop_reason="tool_use",
-                    content=[
-                        SimpleNamespace(
-                            type="tool_use",
-                            id="toolu_1",
-                            name="transfer_to_agent",
-                            input={"reason": "visitor asked for a human"},
-                        )
-                    ],
+                tool_call_response(
+                    "transfer_to_agent",
+                    '{"reason": "visitor asked for a human"}',
                 ),
-                SimpleNamespace(
-                    stop_reason="end_turn",
-                    content=[
-                        SimpleNamespace(
-                            type="text",
-                            text="I'll get a human team member to help you here.",
-                        )
-                    ],
-                ),
+                text_response("I'll get a human team member to help you here."),
             ]
         )
         posted = []
@@ -250,7 +296,7 @@ class VSeeBoxBotTests(unittest.TestCase):
             posted.append((url, json, headers))
             return FakeResponse({"id": 1})
 
-        with patch.object(vc, "_anthropic", return_value=fake), patch.object(
+        with patch.object(vc, "_llm_chat", side_effect=fake), patch.object(
             vc.requests, "get", side_effect=fake_get
         ), patch.object(vc.requests, "post", side_effect=fake_post):
             resp = self.client.post(
@@ -265,7 +311,9 @@ class VSeeBoxBotTests(unittest.TestCase):
         private_notes = [j for u, j, _ in posted if u.endswith("/messages") and j.get("private")]
         self.assertEqual(len(private_notes), 1)
         self.assertIn("visitor asked for a human", private_notes[0]["content"])
-        bot_replies = [j for u, j, _ in posted if u.endswith("/messages") and not j.get("private")]
+        bot_replies = [
+            j for u, j, _ in posted if u.endswith("/messages") and not j.get("private")
+        ]
         self.assertEqual(len(bot_replies), 1)
 
 
