@@ -898,6 +898,7 @@ def _process_incoming(account_id, conversation_id, content):
         try:
             raw_messages = _chatwoot_get_messages(account_id, conversation_id)
             messages = _history_to_messages(raw_messages, content)
+            handoff_messages = [dict(message) for message in messages]
             reply, transfer_requested, transfer_reason = _run_model(
                 messages, account_id, conversation_id
             )
@@ -905,7 +906,9 @@ def _process_incoming(account_id, conversation_id, content):
                 account_id, conversation_id, reply, _bot_token()
             )
             if transfer_requested:
-                _handoff(account_id, conversation_id, messages, transfer_reason)
+                _handoff(
+                    account_id, conversation_id, handoff_messages, transfer_reason
+                )
         except Exception:  # noqa: BLE001
             logging.exception(
                 "vseebox bot failed account=%s conversation=%s",
