@@ -54,6 +54,7 @@ class VSeeBoxBotTests(unittest.TestCase):
                 "VSEEBOX_WEBHOOK_SECRET": "s3cret",
                 "VSEEBOX_HANDOFF_AGENT_ID": "42",
                 "VSEEBOX_API_BASE": "https://watchonvseebox.com",
+                "VSEEBOX_WEBHOOK_ASYNC": "0",
                 "ANTHROPIC_API_KEY": "test-key",
             },
             clear=False,
@@ -180,7 +181,7 @@ class VSeeBoxBotTests(unittest.TestCase):
             )
 
         self.assertEqual(resp.status_code, 200)
-        self.assertEqual(resp.get_json()["status"], "ok")
+        self.assertEqual(resp.get_json()["status"], "accepted")
         self.assertEqual(len(fake.messages.calls), 2)
         self.assertIn("search_titles", [t["name"] for t in fake.messages.calls[0]["tools"]])
         tool_result = fake.messages.calls[1]["messages"][-1]["content"][0]

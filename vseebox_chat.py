@@ -891,6 +891,72 @@ def _conversation_lock(conversation_id):
         return _conversation_locks[conversation_id]
 
 
+def _process_incoming(account_id, conversation_id, content):
+    """Generate and send the reply. Runs after the webhook has been acked."""
+    lock = _conversation_lock(conversation_id)
+    with lock:
+        try:
+            raw_messages = _chatwoot_get_messages(account_id, conversation_id)
+            messages = _history_to_messages(raw_messages, content)
+            reply, transfer_requested, transfer_reason = _run_model(
+                messages, account_id, conversation_id
+            )
+            _send_chatwoot_message(
+                account_id, conversation_id, reply, _bot_token()
+            )
+            if transfer_requested:
+                _handoff(account_id, conversation_id, messages, transfer_reason)
+        except Exception:  # noqa: BLE001
+            logging.exception(
+                "vseebox bot failed account=%s conversation=%s",
+                account_id,
+                conversation_id,
+            )
+            try:
+                _send_chatwoot_message(
+                    account_id,
+                    conversation_id,
+                    FALLBACK_REPLY,
+                    _bot_token(),
+                )
+            except Exception:  # noqa: BLE001
+                logging.exception("vseebox fallback reply failed")
+            try:
+                _handoff(
+                    account_id,
+                    conversation_id,
+                    [{"role": "user", "content": content}],
+                    "bot error",
+                )
+            except Exception:  # noqa: BLE001
+                logging.exception("vseebox error handoff failed")
+
+
+def _start_worker(account_id, conversation_id, content):
+    """Run the model/tool loop off the webhook request.
+
+    Chatwoot's AgentBot webhook times out after 5 seconds and marks the
+    conversation as errored on a slow reply. We ack immediately and reply
+    through the Chatwoot API from a background thread.
+    """
+    async_mode = _env("VSEEBOX_WEBHOOK_ASYNC", "1").lower() not in (
+        "0",
+        "false",
+        "no",
+        "off",
+    )
+    if not async_mode:
+        _process_incoming(account_id, conversation_id, content)
+        return
+    worker = threading.Thread(
+        target=_process_incoming,
+        args=(account_id, conversation_id, content),
+        name=f"vseebox-chat-{conversation_id}",
+        daemon=True,
+    )
+    worker.start()
+
+
 @vseebox_bp.route("/vseebox/webhook", methods=["POST"])
 def vseebox_webhook():
     data = request.get_json(silent=True) or {}
@@ -941,42 +1007,5 @@ def vseebox_webhook():
     if len(content) > 4000:
         content = content[:4000]
 
-    lock = _conversation_lock(conversation_id)
-    with lock:
-        try:
-            raw_messages = _chatwoot_get_messages(account_id, conversation_id)
-            messages = _history_to_messages(raw_messages, content)
-            reply, transfer_requested, transfer_reason = _run_model(
-                messages, account_id, conversation_id
-            )
-            _send_chatwoot_message(
-                account_id, conversation_id, reply, _bot_token()
-            )
-            if transfer_requested:
-                _handoff(account_id, conversation_id, messages, transfer_reason)
-        except Exception:  # noqa: BLE001
-            logging.exception(
-                "vseebox webhook failed account=%s conversation=%s",
-                account_id,
-                conversation_id,
-            )
-            try:
-                _send_chatwoot_message(
-                    account_id,
-                    conversation_id,
-                    FALLBACK_REPLY,
-                    _bot_token(),
-                )
-            except Exception:  # noqa: BLE001
-                logging.exception("vseebox fallback reply failed")
-            try:
-                _handoff(
-                    account_id,
-                    conversation_id,
-                    [{"role": "user", "content": content}],
-                    "bot error",
-                )
-            except Exception:  # noqa: BLE001
-                logging.exception("vseebox error handoff failed")
-
-    return jsonify({"status": "ok"}), 200
+    _start_worker(account_id, conversation_id, content)
+    return jsonify({"status": "accepted"}), 200
