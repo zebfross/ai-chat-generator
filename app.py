@@ -2936,6 +2936,11 @@ def catch_all(path):
     return resp, 404
 
 
+from vseebox_chat import vseebox_bp
+
+MyApp.register_blueprint(vseebox_bp)
+
+
 if __name__ == "__main__":
     port = int(os.environ.get("PORT", 5000))
     MyApp.run(host="0.0.0.0", port=port)
