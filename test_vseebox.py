@@ -439,8 +439,11 @@ class VSeeBoxBotTests(unittest.TestCase):
 
         self.assertEqual(resp.status_code, 200)
         self.assertTrue(any(u.endswith("/assignments") for u, _, _ in posted))
-        assignment = next(j for u, j, _ in posted if u.endswith("/assignments"))
+        assignment_url, assignment, assignment_headers = next(
+            item for item in posted if item[0].endswith("/assignments")
+        )
         self.assertEqual(assignment["assignee_id"], 42)
+        self.assertEqual(assignment_headers["api-access-token"], "bot-token")
         self.assertTrue(any(u.endswith("/toggle_status") for u, _, _ in posted))
         private_notes = [j for u, j, _ in posted if u.endswith("/messages") and j.get("private")]
         self.assertEqual(len(private_notes), 1)

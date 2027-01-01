@@ -1163,11 +1163,18 @@ def _handoff(account_id, conversation_id, messages, reason=""):
 
     agent_id = _env("VSEEBOX_HANDOFF_AGENT_ID")
     if agent_id:
+        # Assign as the AgentBot, not as the human. If we use the human's own
+        # token Chatwoot sees a self-assignment and suppresses the assignment
+        # notification (and its phone push).
+        assign_headers = {
+            "Content-Type": "application/json",
+            "api-access-token": _bot_token() or token,
+        }
         try:
             resp = requests.post(
                 base + "/assignments",
                 json={"assignee_id": int(agent_id), "assignee_type": "User"},
-                headers=headers,
+                headers=assign_headers,
                 timeout=10,
             )
             resp.raise_for_status()
