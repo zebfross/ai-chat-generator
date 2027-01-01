@@ -93,6 +93,7 @@ class VSeeBoxBotTests(unittest.TestCase):
                 "VSEEBOX_API_BASE": "https://watchonvseebox.com",
                 "VSEEBOX_WEBHOOK_ASYNC": "0",
                 "VSEEBOX_LLM_API_KEY": "test-key",
+                "VSEEBOX_CHAT_BOT_SECRET": "site-secret",
             },
             clear=False,
         )
@@ -409,6 +410,149 @@ class VSeeBoxBotTests(unittest.TestCase):
                 self.assertEqual(run.call_count, 2)
                 vc._execute_tool("search_files", {"query": "live TV"})
                 self.assertEqual(run.call_count, 2)
+
+    def test_verified_chat_user_id(self):
+        sender = {"identifier": "wovb-user-42"}
+        self.assertEqual(
+            vc._verified_chat_user_id({"meta": {"hmac_verified": True}}, sender),
+            42,
+        )
+        # Unverified contacts, other identifiers, and garbage are not trusted.
+        self.assertIsNone(
+            vc._verified_chat_user_id({"meta": {"hmac_verified": False}}, sender)
+        )
+        self.assertIsNone(
+            vc._verified_chat_user_id(
+                {"meta": {"hmac_verified": True}}, {"identifier": "42"}
+            )
+        )
+        self.assertIsNone(
+            vc._verified_chat_user_id(
+                {"meta": {"hmac_verified": True}}, {"identifier": "wovb-user-abc"}
+            )
+        )
+
+    def test_account_tools_require_signed_in(self):
+        for name, args in (
+            ("get_my_lists", {}),
+            ("add_to_list", {"list_id": 1, "type": "movie", "id": "parasite-2019"}),
+            ("remove_from_list", {"list_id": 1, "type": "movie", "id": "parasite-2019"}),
+        ):
+            result = json.loads(vc._execute_tool(name, args, None))
+            self.assertEqual(result["error"], "not_signed_in")
+
+    def test_account_tools_call_site_with_secret_and_user(self):
+        calls = []
+
+        def fake_request(method, url, headers=None, timeout=None):
+            calls.append((method, url, headers))
+            if method == "GET":
+                return FakeResponse(
+                    {
+                        "lists": [
+                            {
+                                "id": 7,
+                                "name": "Watchlist",
+                                "count": 0,
+                                "items": [],
+                                "truncated": False,
+                            }
+                        ]
+                    }
+                )
+            return FakeResponse({"lists": []})
+
+        with patch.object(vc.requests, "request", side_effect=fake_request):
+            lists = json.loads(vc._execute_tool("get_my_lists", {}, 3))
+            self.assertEqual(lists["lists"][0]["name"], "Watchlist")
+            added = json.loads(
+                vc._execute_tool(
+                    "add_to_list",
+                    {"list_id": 7, "type": "movie", "id": "the-dark-knight-2008"},
+                    3,
+                )
+            )
+            self.assertTrue(added["ok"])
+            removed = json.loads(
+                vc._execute_tool(
+                    "remove_from_list",
+                    {"list_id": 7, "type": "movie", "id": "293660"},
+                    3,
+                )
+            )
+            self.assertTrue(removed["ok"])
+
+        self.assertEqual(
+            calls[0][:2],
+            ("GET", "https://watchonvseebox.com/api/chat/account/lists"),
+        )
+        self.assertEqual(
+            calls[1][:2],
+            (
+                "POST",
+                "https://watchonvseebox.com/api/chat/account/lists/7/items/movie/the-dark-knight-2008",
+            ),
+        )
+        self.assertEqual(
+            calls[2][:2],
+            (
+                "DELETE",
+                "https://watchonvseebox.com/api/chat/account/lists/7/items/movie/293660",
+            ),
+        )
+        for _method, _url, headers in calls:
+            self.assertEqual(headers["x-chat-bot-secret"], "site-secret")
+            self.assertEqual(headers["x-chat-bot-user"], "3")
+
+    def test_signed_in_webhook_uses_account_tools(self):
+        fake = FakeLLM(
+            [
+                tool_call_response("get_my_lists", "{}"),
+                text_response("Your Watchlist is empty."),
+            ]
+        )
+        posted = []
+        account_calls = []
+
+        def fake_get(url, params=None, headers=None, timeout=None):
+            self.assertTrue(url.endswith("/conversations/55/messages"))
+            return FakeResponse({"payload": []})
+
+        def fake_post(url, json=None, headers=None, timeout=None):
+            posted.append((url, json, headers))
+            return FakeResponse({"id": 1})
+
+        def fake_request(method, url, headers=None, timeout=None):
+            account_calls.append((method, url, headers))
+            return FakeResponse(
+                {"lists": [{"id": 1, "name": "Watchlist", "count": 0, "items": []}]}
+            )
+
+        payload = self.payload(
+            conversation={
+                "id": 55,
+                "meta": {"hmac_verified": True, "assignee": None},
+                "labels": [],
+            },
+            sender={"name": "Zed", "identifier": "wovb-user-3"},
+        )
+        with patch.object(vc, "_llm_chat", side_effect=fake), patch.object(
+            vc.requests, "get", side_effect=fake_get
+        ), patch.object(vc.requests, "post", side_effect=fake_post), patch.object(
+            vc.requests, "request", side_effect=fake_request
+        ):
+            resp = self.client.post(
+                "/vseebox/webhook?secret=s3cret", json=payload
+            )
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(len(account_calls), 1)
+        self.assertEqual(account_calls[0][2]["x-chat-bot-user"], "3")
+        # The model was told the visitor is signed in.
+        self.assertIn(
+            "signed in to a watchonvseebox.com account",
+            fake.calls[0]["messages"][0]["content"],
+        )
+        self.assertEqual(len(posted), 1)
 
     def test_handoff_assigns_agent_and_marks_chat(self):
         fake = FakeLLM(

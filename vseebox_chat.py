@@ -23,6 +23,7 @@ Environment:
   VSEEBOX_GITHUB_DOCS_PATH      Default: docs/chatbot
   VSEEBOX_GITHUB_DOCS_REF       Default: main
   VSEEBOX_GITHUB_DOCS_TTL       Cache seconds for docs (default: 300)
+  VSEEBOX_CHAT_BOT_SECRET       Shared secret for the site's account API
 """
 
 import base64
@@ -105,6 +106,10 @@ def _llm_base_url():
 
 def _llm_api_key():
     return _env("VSEEBOX_LLM_API_KEY") or _env("OPENCODE_API_KEY")
+
+
+def _chat_bot_secret():
+    return _env("VSEEBOX_CHAT_BOT_SECRET") or _env("CHAT_BOT_SECRET")
 
 
 def _model():
@@ -428,6 +433,75 @@ TOOLS = [
                 },
             },
             "required": ["path"],
+        },
+    },
+    {
+        "name": "get_my_lists",
+        "description": (
+            "Get the signed-in visitor's watchlists: ids, names, counts, and titles. "
+            "Use this before adding or removing a title so you use the right list "
+            "(usually the default 'Watchlist'). Only works when the visitor is signed "
+            "in to watchonvseebox.com."
+        ),
+        "input_schema": {
+            "type": "object",
+            "properties": {},
+            "required": [],
+        },
+    },
+    {
+        "name": "add_to_list",
+        "description": (
+            "Add a movie or show to one of the signed-in visitor's lists. First call "
+            "get_my_lists for list_id and search_titles/get_title for the exact title "
+            "type and slug or id. If several titles match the visitor's words, ask "
+            "which one first. Only add titles the visitor clearly asked for."
+        ),
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "list_id": {
+                    "type": "integer",
+                    "description": "The target list id from get_my_lists.",
+                },
+                "type": {
+                    "type": "string",
+                    "enum": ["movie", "show"],
+                    "description": "The title's type from search_titles.",
+                },
+                "id": {
+                    "type": "string",
+                    "description": "The title's slug (e.g. 'the-dark-knight-2008') or content id from search_titles/get_title.",
+                },
+            },
+            "required": ["list_id", "type", "id"],
+        },
+    },
+    {
+        "name": "remove_from_list",
+        "description": (
+            "Remove a movie or show from one of the signed-in visitor's lists. Use "
+            "get_my_lists for the list_id and title details. Confirm the exact title "
+            "and list with the visitor before removing."
+        ),
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "list_id": {
+                    "type": "integer",
+                    "description": "The target list id from get_my_lists.",
+                },
+                "type": {
+                    "type": "string",
+                    "enum": ["movie", "show"],
+                    "description": "The title's type from get_my_lists/search_titles.",
+                },
+                "id": {
+                    "type": "string",
+                    "description": "The title's slug or content id from get_my_lists/search_titles.",
+                },
+            },
+            "required": ["list_id", "type", "id"],
         },
     },
     {
@@ -1015,7 +1089,94 @@ def _tool_read_file(inp):
     )
 
 
-def _execute_tool(name, tool_input):
+# ---------------------------------------------------------------------------
+# Signed-in account tools (server-to-server with movie-catalog)
+# ---------------------------------------------------------------------------
+
+
+def _not_signed_in():
+    return json.dumps(
+        {
+            "error": "not_signed_in",
+            "message": (
+                "This visitor is not signed in to watchonvseebox.com. Ask them "
+                "to sign in on the site first, then try again."
+            ),
+        }
+    )
+
+
+def _site_account_request(method, path, user_id, timeout=15):
+    secret = _chat_bot_secret()
+    if not secret:
+        raise RuntimeError("Account tools are not configured.")
+    resp = requests.request(
+        method,
+        _api_base() + path,
+        headers={
+            "x-chat-bot-secret": secret,
+            "x-chat-bot-user": str(user_id),
+            "Accept": "application/json",
+            "User-Agent": "WatchOnVSeeBoxChat/1.0",
+        },
+        timeout=timeout,
+    )
+    if resp.status_code >= 400:
+        detail = ""
+        try:
+            error = resp.json().get("error")
+            if isinstance(error, dict):
+                error = error.get("message")
+            if error:
+                detail = f": {error}"
+        except Exception:  # noqa: BLE001
+            pass
+        raise RuntimeError(
+            f"The account service returned HTTP {resp.status_code}{detail}."
+        )
+    if resp.status_code == 204:
+        return {}
+    try:
+        return resp.json()
+    except ValueError:
+        return {}
+
+
+def _tool_get_my_lists(_inp, chat_user_id):
+    if not chat_user_id:
+        return _not_signed_in()
+    data = _site_account_request("GET", "/api/chat/account/lists", chat_user_id)
+    return json.dumps(data, ensure_ascii=False)
+
+
+def _list_item_tool(inp, chat_user_id, add):
+    if not chat_user_id:
+        return _not_signed_in()
+    try:
+        list_id = int(inp.get("list_id"))
+    except (TypeError, ValueError):
+        return json.dumps({"error": "list_id must be an integer from get_my_lists."})
+    kind = str(inp.get("type") or "").strip()
+    ident = str(inp.get("id") or "").strip()
+    if kind not in ("movie", "show") or not ident:
+        return json.dumps({"error": "type must be movie or show, and id is required."})
+    path = (
+        f"/api/chat/account/lists/{list_id}/items/{kind}/"
+        + quote(ident, safe="")
+    )
+    _site_account_request("POST" if add else "DELETE", path, chat_user_id)
+    return json.dumps(
+        {
+            "ok": True,
+            "action": "added" if add else "removed",
+            "list_id": list_id,
+            "type": kind,
+            "id": ident,
+        }
+    )
+
+
+def _execute_tool(name, tool_input, chat_user_id=None):
     try:
         if name == "search_titles":
             return _tool_search_titles(tool_input or {})
@@ -1035,6 +1196,12 @@ def _execute_tool(name, tool_input):
             return _tool_search_files(tool_input or {})
         if name == "read_file":
             return _tool_read_file(tool_input or {})
+        if name == "get_my_lists":
+            return _tool_get_my_lists(tool_input or {}, chat_user_id)
+        if name == "add_to_list":
+            return _list_item_tool(tool_input or {}, chat_user_id, True)
+        if name == "remove_from_list":
+            return _list_item_tool(tool_input or {}, chat_user_id, False)
         if name == "transfer_to_agent":
             return (
                 "Handoff requested. Tell the visitor a human team member will "
@@ -1210,13 +1377,32 @@ def _handoff(account_id, conversation_id, messages, reason=""):
 # ---------------------------------------------------------------------------
 
 
-def _system_prompt():
+def _system_prompt(chat_user_id=None):
     now = datetime.now(timezone.utc)
     et = now.astimezone(ET)
     hour = et.strftime("%I").lstrip("0") or "12"
     et_now = f"{et.strftime('%A, %B')} {et.day}, {et.strftime('%Y')} {hour}:{et.strftime('%M %p')} ET"
     utc_now = now.strftime("%A, %B %d, %Y %H:%M UTC")
+    account_note = (
+        "VISITOR ACCOUNT:\n"
+        "- The visitor is signed in to a watchonvseebox.com account and their "
+        "identity is verified. You can use get_my_lists, add_to_list, and "
+        "remove_from_list for their own lists. Use them only when the visitor asks "
+        "about their lists or watchlist. Always resolve the title first with "
+        "search_titles/get_title; if several titles match, ask which one before "
+        "adding or removing. Only add or remove titles the visitor clearly asked "
+        "for. For removals, confirm the exact title and list first. After a "
+        "successful add/remove, confirm in one sentence with the list name and "
+        "title.\n\n"
+        if chat_user_id
+        else "VISITOR ACCOUNT:\n"
+        "- The visitor is not signed in to watchonvseebox.com. If they ask to add "
+        "or remove something from their watchlist, tell them to sign in on "
+        "watchonvseebox.com first and ask again. Never mention tools or APIs.\n\n"
+    )
     return (
+        account_note
+        + 
         "You are the Watch on vSeeBox website assistant, an independent guide to "
         "what's on vSeeBox. You are not affiliated with vSeeBox or HeatVOD. You do "
         "not stream or sell content; you help visitors find movies and shows, "
@@ -1337,10 +1523,10 @@ def _llm_chat(messages, session_id):
     return data
 
 
-def _run_model(messages, account_id, conversation_id):
+def _run_model(messages, account_id, conversation_id, chat_user_id=None):
     transfer_requested = False
     transfer_reason = ""
-    chat = [{"role": "system", "content": _system_prompt()}]
+    chat = [{"role": "system", "content": _system_prompt(chat_user_id)}]
     for message in messages:
         if message.get("role") in ("user", "assistant") and isinstance(
             message.get("content"), str
@@ -1375,7 +1561,7 @@ def _run_model(messages, account_id, conversation_id):
             function = call.get("function") or {}
             name = str(function.get("name") or "")
             tool_input = _parse_tool_arguments(function.get("arguments"))
-            result = _execute_tool(name, tool_input)
+            result = _execute_tool(name, tool_input, chat_user_id)
             if name == "transfer_to_agent":
                 transfer_requested = True
                 transfer_reason = str(tool_input.get("reason") or "")
@@ -1423,7 +1609,7 @@ def _conversation_lock(conversation_id):
         return _conversation_locks[conversation_id]
 
 
-def _process_incoming(account_id, conversation_id, content):
+def _process_incoming(account_id, conversation_id, content, chat_user_id=None):
     """Generate and send the reply. Runs after the webhook has been acked."""
     lock = _conversation_lock(conversation_id)
     with lock:
@@ -1432,7 +1618,7 @@ def _process_incoming(account_id, conversation_id, content):
             messages = _history_to_messages(raw_messages, content)
             handoff_messages = [dict(message) for message in messages]
             reply, transfer_requested, transfer_reason = _run_model(
-                messages, account_id, conversation_id
+                messages, account_id, conversation_id, chat_user_id=chat_user_id
             )
             _send_chatwoot_message(
                 account_id, conversation_id, reply, _bot_token()
@@ -1467,7 +1653,7 @@ def _process_incoming(account_id, conversation_id, content):
                 logging.exception("vseebox error handoff failed")
 
 
-def _start_worker(account_id, conversation_id, content):
+def _start_worker(account_id, conversation_id, content, chat_user_id=None):
     """Run the model/tool loop off the webhook request.
 
     Chatwoot's AgentBot webhook times out after 5 seconds and marks the
@@ -1481,15 +1667,31 @@ def _start_worker(account_id, conversation_id, content):
         "off",
     )
     if not async_mode:
-        _process_incoming(account_id, conversation_id, content)
+        _process_incoming(account_id, conversation_id, content, chat_user_id)
         return
     worker = threading.Thread(
         target=_process_incoming,
-        args=(account_id, conversation_id, content),
+        args=(account_id, conversation_id, content, chat_user_id),
         name=f"vseebox-chat-{conversation_id}",
         daemon=True,
     )
     worker.start()
+
+
+def _verified_chat_user_id(conversation, sender):
+    """The site user id, only when Chatwoot verifies the HMAC identity."""
+    meta = (conversation or {}).get("meta") or {}
+    if meta.get("hmac_verified") is not True:
+        return None
+    identifier = str((sender or {}).get("identifier") or "").strip()
+    prefix = "wovb-user-"
+    if not identifier.startswith(prefix):
+        return None
+    try:
+        user_id = int(identifier[len(prefix) :])
+    except ValueError:
+        return None
+    return user_id if user_id > 0 else None
 
 
 @vseebox_bp.route("/vseebox/webhook", methods=["POST"])
@@ -1549,5 +1751,6 @@ def vseebox_webhook():
     if len(content) > 4000:
         content = content[:4000]
 
-    _start_worker(account_id, conversation_id, content)
+    chat_user_id = _verified_chat_user_id(conversation, data.get("sender") or {})
+    _start_worker(account_id, conversation_id, content, chat_user_id)
     return jsonify({"status": "accepted"}), 200
