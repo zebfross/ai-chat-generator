@@ -364,12 +364,51 @@ class VSeeBoxBotTests(unittest.TestCase):
     def test_files_search_requires_token(self):
         with patch.dict(
             os.environ,
-            {"VSEEBOX_GITHUB_DOCS_TOKEN": "", "GITHUB_DOCS_TOKEN": ""},
+            {
+                "VSEEBOX_GITHUB_DOCS_TOKEN": "",
+                "GITHUB_DOCS_TOKEN": "",
+                "VSEEBOX_DOCS_LOCAL_REPO": "",
+            },
         ):
             result = json.loads(
                 vc._execute_tool("search_files", {"query": "trakt"})
             )
         self.assertIn("not configured", result["error"])
+
+    def test_files_search_from_local_checkout(self):
+        import tempfile
+        from pathlib import Path
+
+        with tempfile.TemporaryDirectory() as tmp:
+            docs_dir = Path(tmp) / "docs" / "chatbot"
+            (docs_dir / "guides").mkdir(parents=True)
+            (docs_dir / "live-tv.md").write_text(
+                "# Live TV\n\nUse the live TV guide to see what is on.\n"
+            )
+            (docs_dir / "guides" / "trakt.md").write_text(
+                "# Trakt sync\n\nConnect Trakt in Settings.\n"
+            )
+            (docs_dir / "ignore.png").write_text("not a doc")
+            with patch.dict(
+                os.environ,
+                {
+                    "VSEEBOX_DOCS_LOCAL_REPO": tmp,
+                    "VSEEBOX_GITHUB_DOCS_PATH": "docs/chatbot",
+                    "VSEEBOX_GITHUB_DOCS_TTL": "300",
+                },
+            ), patch.object(vc.subprocess, "run") as run:
+                run.return_value.returncode = 0
+                vc._docs_cache.update({"key": None, "expires": 0.0, "files": None})
+                result = json.loads(
+                    vc._execute_tool("search_files", {"query": "connect Trakt"})
+                )
+                self.assertEqual(result["results"][0]["path"], "guides/trakt.md")
+                doc = json.loads(vc._execute_tool("read_file", {"path": "guides/trakt.md"}))
+                self.assertEqual(doc["title"], "Trakt sync")
+                # One fetch + one reset on the first load, then cached.
+                self.assertEqual(run.call_count, 2)
+                vc._execute_tool("search_files", {"query": "live TV"})
+                self.assertEqual(run.call_count, 2)
 
     def test_handoff_assigns_agent_and_marks_chat(self):
         fake = FakeLLM(

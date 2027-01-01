@@ -17,6 +17,8 @@ Environment:
   VSEEBOX_LLM_MODEL             Default: deepseek-v4.1-flash
   VSEEBOX_API_BASE              Site base URL (default: https://watchonvseebox.com)
   VSEEBOX_GITHUB_DOCS_TOKEN     Read-only GitHub token for the help docs folder
+  VSEEBOX_DOCS_LOCAL_REPO       Local sparse checkout of movie-catalog (preferred
+                                on the server; no GitHub API token needed)
   VSEEBOX_GITHUB_DOCS_REPO      Default: zebfross/movie-catalog
   VSEEBOX_GITHUB_DOCS_PATH      Default: docs/chatbot
   VSEEBOX_GITHUB_DOCS_REF       Default: main
@@ -29,10 +31,12 @@ import json
 import logging
 import os
 import re
+import subprocess
 import threading
 import time
 from collections import OrderedDict
 from datetime import datetime, timezone
+from pathlib import Path
 from urllib.parse import quote
 from zoneinfo import ZoneInfo
 
@@ -109,6 +113,10 @@ def _model():
 
 def _docs_token():
     return _env("VSEEBOX_GITHUB_DOCS_TOKEN") or _env("GITHUB_DOCS_TOKEN")
+
+
+def _docs_local_repo():
+    return _env("VSEEBOX_DOCS_LOCAL_REPO")
 
 
 def _docs_repo():
@@ -784,13 +792,72 @@ def _collect_docs(repo, root, ref):
     return files
 
 
+def _read_local_docs(repo_dir, root):
+    base = Path(repo_dir) / root
+    if not base.is_dir():
+        raise RuntimeError("The local help docs folder is missing: " + str(base))
+    docs = []
+    for path in sorted(base.rglob("*")):
+        if not path.is_file() or ".git" in path.parts:
+            continue
+        if path.suffix.lower() not in DOC_EXTENSIONS:
+            continue
+        rel = path.relative_to(base).as_posix()
+        if not rel or ".." in rel.split("/"):
+            continue
+        try:
+            content = path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        docs.append(_doc_entry(rel, content))
+    docs.sort(key=lambda doc: doc["path"].lower())
+    return docs
+
+
+def _load_local_docs(repo_dir, root, ref):
+    git_env = dict(os.environ)
+    git_env["GIT_TERMINAL_PROMPT"] = "0"
+    try:
+        fetch = subprocess.run(
+            ["git", "-C", repo_dir, "fetch", "--depth", "1", "origin", ref],
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=30,
+            env=git_env,
+        )
+        if fetch.returncode != 0:
+            raise RuntimeError(
+                (fetch.stderr or fetch.stdout or "git fetch failed").strip()[:300]
+            )
+        reset = subprocess.run(
+            ["git", "-C", repo_dir, "reset", "--hard", "FETCH_HEAD"],
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=30,
+            env=git_env,
+        )
+        if reset.returncode != 0:
+            raise RuntimeError(
+                (reset.stderr or reset.stdout or "git reset failed").strip()[:300]
+            )
+    except Exception as exc:  # noqa: BLE001
+        logging.warning(
+            "vseebox docs git refresh failed; using existing local checkout: %s",
+            exc,
+        )
+    return _read_local_docs(repo_dir, root)
+
+
 def _load_docs(force=False):
-    if not _docs_token():
+    local_repo = _docs_local_repo()
+    if not local_repo and not _docs_token():
         raise RuntimeError("Help docs search is not configured yet.")
     repo = _docs_repo()
     root = _docs_path()
     ref = _docs_ref()
-    key = (repo, root, ref)
+    key = ("local", local_repo, root) if local_repo else (repo, root, ref)
     now = time.time()
     with _docs_lock:
         if (
@@ -801,14 +868,19 @@ def _load_docs(force=False):
         ):
             return _docs_cache["files"]
         try:
-            files = _collect_docs(repo, root, ref)
+            if local_repo:
+                files = _load_local_docs(local_repo, root, ref)
+                source = local_repo
+            else:
+                files = _collect_docs(repo, root, ref)
+                source = repo
             _docs_cache.update(
                 {"key": key, "expires": now + _docs_ttl(), "files": files}
             )
             logging.info(
-                "vseebox docs loaded count=%s repo=%s path=%s",
+                "vseebox docs loaded count=%s source=%s path=%s",
                 len(files),
-                repo,
+                source,
                 root,
             )
             return files
