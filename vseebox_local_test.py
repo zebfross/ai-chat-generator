@@ -41,7 +41,7 @@ import vseebox_chat as vc  # noqa: E402
 logging.basicConfig(level=logging.INFO, format="%(message)s")
 logging.getLogger("werkzeug").setLevel(logging.WARNING)
 
-PAGE = """<!doctype html>
+PAGE = r"""<!doctype html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
@@ -60,7 +60,10 @@ PAGE = """<!doctype html>
   #log { background:var(--panel); border:1px solid var(--border); border-radius:12px; padding:16px; min-height:300px; max-height:60vh; overflow:auto; display:flex; flex-direction:column; gap:12px; }
   .msg { max-width:85%; padding:9px 12px; border-radius:12px; white-space:pre-wrap; word-break:break-word; }
   .msg.user { align-self:flex-end; background:#0e7490; color:#fff; }
-  .msg.bot { align-self:flex-start; background:#21262d; border:1px solid var(--border); }
+  .msg.bot { align-self:flex-start; background:#21262d; border:1px solid var(--border); white-space:normal; }
+  .msg.bot a { color:var(--accent); text-decoration:underline; }
+  .msg.bot ul, .msg.bot ol { margin:4px 0 4px 20px; padding:0; }
+  .msg.bot code { background:#30363d; padding:1px 4px; border-radius:4px; }
   .msg.note { align-self:flex-start; color:var(--muted); font-size:12px; padding:0; background:none; border:none; }
   form { display:flex; gap:8px; margin-top:12px; }
   input[type=text] { flex:1; background:var(--panel); color:var(--text); border:1px solid var(--border); border-radius:10px; padding:11px 12px; font-size:15px; }
@@ -96,10 +99,47 @@ const send = document.getElementById('send');
 let history = [];
 let busy = false;
 
+function escapeHtml(s) {
+  return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+}
+
+function inlineMarkdown(s) {
+  s = s.replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g,
+    (m, label, url) => '<a href="' + url + '" target="_blank" rel="noopener noreferrer">' + label + '</a>');
+  s = s.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
+  s = s.replace(/`([^`]+)`/g, '<code>$1</code>');
+  s = s.replace(/(^|[^*])\*([^*\n]+)\*/g, '$1<em>$2</em>');
+  return s;
+}
+
+function renderMarkdown(text) {
+  const lines = String(text || '').replace(/\r\n?/g, '\n').split('\n');
+  let html = '';
+  let list = null;
+  function closeList() { if (list) { html += '</' + list + '>'; list = null; } }
+  for (const raw of lines) {
+    const line = raw.trimEnd();
+    const ul = line.match(/^\s*[-*]\s+(.*)$/);
+    const ol = line.match(/^\s*\d+\.\s+(.*)$/);
+    if (ul || ol) {
+      const type = ul ? 'ul' : 'ol';
+      if (list !== type) { closeList(); list = type; html += '<' + type + '>'; }
+      html += '<li>' + inlineMarkdown(escapeHtml((ul || ol)[1])) + '</li>';
+      continue;
+    }
+    if (!line.trim()) { closeList(); html += '<br>'; continue; }
+    closeList();
+    html += inlineMarkdown(escapeHtml(line)) + '<br>';
+  }
+  closeList();
+  return html || escapeHtml(text || '');
+}
+
 function add(role, text) {
   const el = document.createElement('div');
   el.className = 'msg ' + role;
-  el.textContent = text;
+  if (role === 'bot') el.innerHTML = renderMarkdown(text);
+  else el.textContent = text;
   log.appendChild(el);
   log.scrollTop = log.scrollHeight;
   return el;
