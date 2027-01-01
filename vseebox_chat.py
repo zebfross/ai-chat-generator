@@ -16,8 +16,14 @@ Environment:
   VSEEBOX_LLM_BASE_URL          Default: https://opencode.ai/inference/go/openai/v1
   VSEEBOX_LLM_MODEL             Default: deepseek-v4.1-flash
   VSEEBOX_API_BASE              Site base URL (default: https://watchonvseebox.com)
+  VSEEBOX_GITHUB_DOCS_TOKEN     Read-only GitHub token for the help docs folder
+  VSEEBOX_GITHUB_DOCS_REPO      Default: zebfross/movie-catalog
+  VSEEBOX_GITHUB_DOCS_PATH      Default: docs/chatbot
+  VSEEBOX_GITHUB_DOCS_REF       Default: main
+  VSEEBOX_GITHUB_DOCS_TTL       Cache seconds for docs (default: 300)
 """
 
+import base64
 import html
 import json
 import logging
@@ -27,6 +33,7 @@ import threading
 import time
 from collections import OrderedDict
 from datetime import datetime, timezone
+from urllib.parse import quote
 from zoneinfo import ZoneInfo
 
 import requests
@@ -37,6 +44,12 @@ vseebox_bp = Blueprint("vseebox", __name__)
 DEFAULT_API_BASE = "https://watchonvseebox.com"
 DEFAULT_LLM_BASE_URL = "https://opencode.ai/inference/go/openai/v1"
 DEFAULT_MODEL = "deepseek-v4.1-flash"
+DEFAULT_DOCS_REPO = "zebfross/movie-catalog"
+DEFAULT_DOCS_PATH = "docs/chatbot"
+DEFAULT_DOCS_REF = "main"
+DEFAULT_DOCS_TTL = 300
+MAX_DOC_CHARS = 12000
+DOC_EXTENSIONS = (".md", ".markdown", ".txt")
 FALLBACK_REPLY = (
     "I'm having trouble answering that right now. I've flagged the chat for a "
     "human, so someone can follow up here."
@@ -51,6 +64,8 @@ _seen_lock = threading.Lock()
 _seen_messages = OrderedDict()
 _conversation_locks = {}
 _conversation_locks_guard = threading.Lock()
+_docs_lock = threading.Lock()
+_docs_cache = {"key": None, "expires": 0.0, "files": None}
 
 
 def _env(name, default=""):
@@ -90,6 +105,29 @@ def _llm_api_key():
 
 def _model():
     return _env("VSEEBOX_LLM_MODEL", DEFAULT_MODEL)
+
+
+def _docs_token():
+    return _env("VSEEBOX_GITHUB_DOCS_TOKEN") or _env("GITHUB_DOCS_TOKEN")
+
+
+def _docs_repo():
+    return _env("VSEEBOX_GITHUB_DOCS_REPO", DEFAULT_DOCS_REPO)
+
+
+def _docs_path():
+    return _env("VSEEBOX_GITHUB_DOCS_PATH", DEFAULT_DOCS_PATH).strip("/")
+
+
+def _docs_ref():
+    return _env("VSEEBOX_GITHUB_DOCS_REF", DEFAULT_DOCS_REF)
+
+
+def _docs_ttl():
+    try:
+        return max(0, int(_env("VSEEBOX_GITHUB_DOCS_TTL", str(DEFAULT_DOCS_TTL))))
+    except ValueError:
+        return DEFAULT_DOCS_TTL
 
 
 def _site_get(path, params=None, timeout=15):
@@ -339,6 +377,52 @@ TOOLS = [
         },
     },
     {
+        "name": "search_files",
+        "description": (
+            "Search the curated Watch on vSeeBox help docs. Use for questions "
+            "about how the site works, accounts and sign-in, lists, alerts, watch "
+            "history, Trakt sync, comments, the Android TV app Ember, Play on TV, "
+            "the developer API, privacy, deleting an account, and vSeeBox device "
+            "or deals pages. Do not use for movie/show catalog lookups or live TV "
+            "schedules; use search_titles, live_now, and the other data tools for "
+            "those. Returns matching doc paths, titles, and snippets."
+        ),
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "query": {
+                    "type": "string",
+                    "description": "What the visitor wants to know, in a few words or a question.",
+                },
+                "limit": {
+                    "type": "integer",
+                    "description": "Maximum docs to return (1-10, default 5).",
+                    "minimum": 1,
+                    "maximum": 10,
+                },
+            },
+            "required": ["query"],
+        },
+    },
+    {
+        "name": "read_file",
+        "description": (
+            "Read one help doc by the path returned by search_files. Use when the "
+            "snippet is not enough to answer the visitor accurately. Do not guess a "
+            "path; call search_files first."
+        ),
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "path": {
+                    "type": "string",
+                    "description": "The doc path from a search_files result, e.g. 'trakt.md'.",
+                },
+            },
+            "required": ["path"],
+        },
+    },
+    {
         "name": "transfer_to_agent",
         "description": (
             "Hand the conversation to a human team member. Use when the visitor "
@@ -580,6 +664,285 @@ def _tool_get_vseebox_offer(_inp):
     return json.dumps(result, ensure_ascii=False)
 
 
+# ---------------------------------------------------------------------------
+# GitHub-backed help docs (private repo, allowlisted folder)
+# ---------------------------------------------------------------------------
+
+DOC_STOPWORDS = {
+    "a", "an", "and", "are", "as", "at", "be", "by", "can", "do", "does",
+    "for", "from", "how", "i", "if", "in", "is", "it", "my", "of", "on",
+    "or", "our", "that", "the", "this", "to", "was", "we", "what", "when",
+    "where", "which", "who", "why", "will", "with", "you", "your",
+}
+
+
+def _github_api_base():
+    return _env("VSEEBOX_GITHUB_API_URL", "https://api.github.com").rstrip("/")
+
+
+def _github_get_contents(repo, path, ref):
+    url = (
+        _github_api_base()
+        + "/repos/"
+        + repo
+        + "/contents/"
+        + quote(path, safe="/")
+    )
+    resp = requests.get(
+        url,
+        headers={
+            "Authorization": "Bearer " + _docs_token(),
+            "Accept": "application/vnd.github+json",
+            "X-GitHub-Api-Version": "2022-11-28",
+            "User-Agent": "WatchOnVSeeBoxChat/1.0",
+        },
+        params={"ref": ref},
+        timeout=20,
+    )
+    if resp.status_code == 404:
+        raise RuntimeError("The help docs folder was not found on GitHub.")
+    if resp.status_code in (401, 403):
+        raise RuntimeError(
+            "GitHub refused the help docs request. Check the docs token's repo access and rate limit."
+        )
+    resp.raise_for_status()
+    return resp.json()
+
+
+def _doc_entry(rel_path, content):
+    lines = content.splitlines()
+    title = ""
+    for line in lines:
+        stripped = line.strip()
+        if stripped.startswith("# "):
+            title = stripped[2:].strip()
+            break
+    if not title:
+        title = (
+            os.path.splitext(os.path.basename(rel_path))[0]
+            .replace("-", " ")
+            .replace("_", " ")
+            .title()
+        )
+    headings = " ".join(
+        line.strip().lstrip("#").strip()
+        for line in lines
+        if line.strip().startswith("#")
+    )
+    return {
+        "path": rel_path,
+        "title": title,
+        "content": content,
+        "lower": content.lower(),
+        "title_lower": title.lower(),
+        "headings_lower": headings.lower(),
+    }
+
+
+def _collect_docs(repo, root, ref):
+    files = []
+
+    def walk(path, depth):
+        if depth > 4:
+            return
+        items = _github_get_contents(repo, path, ref)
+        if isinstance(items, dict):
+            items = [items]
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            kind = item.get("type")
+            item_path = item.get("path") or ""
+            if kind == "dir":
+                walk(item_path, depth + 1)
+                continue
+            if kind != "file":
+                continue
+            if not item_path.lower().endswith(DOC_EXTENSIONS):
+                continue
+            if item_path.startswith(root + "/"):
+                rel_path = item_path[len(root) + 1 :]
+            else:
+                rel_path = item.get("name") or item_path
+            if not rel_path or ".." in rel_path.split("/"):
+                continue
+            data = item
+            if not (isinstance(data.get("content"), str) and data.get("encoding") == "base64"):
+                data = _github_get_contents(repo, item_path, ref)
+            encoded = data.get("content") if isinstance(data, dict) else None
+            if not isinstance(encoded, str) or not encoded:
+                continue
+            try:
+                content = base64.b64decode(encoded).decode("utf-8", errors="replace")
+            except Exception:  # noqa: BLE001
+                logging.exception("vseebox docs: could not decode %s", rel_path)
+                continue
+            files.append(_doc_entry(rel_path, content))
+
+    walk(root, 0)
+    files.sort(key=lambda doc: doc["path"].lower())
+    return files
+
+
+def _load_docs(force=False):
+    if not _docs_token():
+        raise RuntimeError("Help docs search is not configured yet.")
+    repo = _docs_repo()
+    root = _docs_path()
+    ref = _docs_ref()
+    key = (repo, root, ref)
+    now = time.time()
+    with _docs_lock:
+        if (
+            not force
+            and _docs_cache["key"] == key
+            and _docs_cache["files"] is not None
+            and now < _docs_cache["expires"]
+        ):
+            return _docs_cache["files"]
+        try:
+            files = _collect_docs(repo, root, ref)
+            _docs_cache.update(
+                {"key": key, "expires": now + _docs_ttl(), "files": files}
+            )
+            logging.info(
+                "vseebox docs loaded count=%s repo=%s path=%s",
+                len(files),
+                repo,
+                root,
+            )
+            return files
+        except Exception:  # noqa: BLE001
+            if _docs_cache["key"] == key and _docs_cache["files"] is not None:
+                logging.exception("vseebox docs refresh failed; using cached copy")
+                return _docs_cache["files"]
+            raise
+
+
+def _search_terms(query):
+    raw = re.findall(r"[a-z0-9]+", (query or "").lower())
+    terms = [term for term in raw if len(term) > 1 and term not in DOC_STOPWORDS]
+    return terms or raw
+
+
+def _doc_snippet(text, terms, before=110, after=190):
+    lower = text.lower()
+    positions = [lower.find(term) for term in terms]
+    positions = [pos for pos in positions if pos >= 0]
+    index = min(positions) if positions else 0
+    start = max(0, index - before)
+    end = min(len(text), index + after)
+    snippet = re.sub(r"\s+", " ", text[start:end]).strip()
+    if start > 0:
+        snippet = "…" + snippet
+    if end < len(text):
+        snippet = snippet + "…"
+    return snippet
+
+
+def _tool_search_files(inp):
+    query = str(inp.get("query") or "").strip()
+    if not query:
+        return json.dumps({"error": "query is required."})
+    try:
+        limit = int(inp.get("limit") or 5)
+    except (TypeError, ValueError):
+        limit = 5
+    limit = max(1, min(10, limit))
+    try:
+        docs = _load_docs()
+    except Exception as exc:  # noqa: BLE001
+        logging.warning("vseebox docs search unavailable: %s", exc)
+        return json.dumps({"error": str(exc)})
+    terms = _search_terms(query)
+    phrase = re.sub(r"\s+", " ", query.lower()).strip()
+    scored = []
+    for doc in docs:
+        score = 0
+        for term in set(terms):
+            if term in doc["title_lower"]:
+                score += 8
+            elif term in doc["path"].lower():
+                score += 4
+            if term in doc["headings_lower"]:
+                score += 3
+            count = doc["lower"].count(term)
+            if count:
+                score += min(count, 5)
+        if len(phrase) > 3:
+            if phrase in doc["title_lower"]:
+                score += 10
+            elif phrase in doc["lower"]:
+                score += 4
+        if score > 0:
+            scored.append((score, doc))
+    scored.sort(key=lambda pair: (-pair[0], pair[1]["title"].lower()))
+    results = [
+        {
+            "path": doc["path"],
+            "title": doc["title"],
+            "snippet": _doc_snippet(doc["content"], terms),
+        }
+        for _score, doc in scored[:limit]
+    ]
+    return json.dumps(
+        {
+            "query": query,
+            "returned": len(results),
+            "results": results,
+            "note": (
+                "These are internal help docs. Answer in your own words and link "
+                "to public watchonvseebox.com pages, not GitHub or doc paths."
+            ),
+        },
+        ensure_ascii=False,
+    )
+
+
+def _tool_read_file(inp):
+    path = str(inp.get("path") or "").strip()
+    root = _docs_path()
+    clean = path.lstrip("/")
+    if clean.startswith(root + "/"):
+        clean = clean[len(root) + 1 :]
+    parts = clean.split("/")
+    if not clean or ".." in parts or "\\" in clean:
+        return json.dumps({"error": "Invalid document path."})
+    try:
+        docs = _load_docs()
+    except Exception as exc:  # noqa: BLE001
+        logging.warning("vseebox docs read unavailable: %s", exc)
+        return json.dumps({"error": str(exc)})
+    doc = next((d for d in docs if d["path"] == clean), None)
+    if doc is None:
+        lowered = clean.lower()
+        doc = next((d for d in docs if d["path"].lower() == lowered), None)
+    if doc is None:
+        return json.dumps(
+            {
+                "error": "No such help doc. Use search_files to find a valid path.",
+                "available": [d["path"] for d in docs],
+            }
+        )
+    content = doc["content"]
+    truncated = len(content) > MAX_DOC_CHARS
+    if truncated:
+        content = content[:MAX_DOC_CHARS]
+    return json.dumps(
+        {
+            "path": doc["path"],
+            "title": doc["title"],
+            "content": content,
+            "truncated": truncated,
+            "note": (
+                "These are internal help docs. Answer in your own words and link "
+                "to public watchonvseebox.com pages, not GitHub or doc paths."
+            ),
+        },
+        ensure_ascii=False,
+    )
+
+
 def _execute_tool(name, tool_input):
     try:
         if name == "search_titles":
@@ -596,6 +959,10 @@ def _execute_tool(name, tool_input):
             return _tool_sports_games(tool_input or {})
         if name == "get_vseebox_offer":
             return _tool_get_vseebox_offer(tool_input or {})
+        if name == "search_files":
+            return _tool_search_files(tool_input or {})
+        if name == "read_file":
+            return _tool_read_file(tool_input or {})
         if name == "transfer_to_agent":
             return (
                 "Handoff requested. Tell the visitor a human team member will "
@@ -783,6 +1150,12 @@ def _system_prompt():
         "- Use recently_added for 'what's new'; live_now for channels or what's on now; "
         "channel_schedule for a channel's upcoming programs; sports_games for games and "
         "their channels; get_vseebox_offer for price/coupon questions.\n"
+        "- For how the site works, accounts/sign-in, lists, alerts, watch history, Trakt, "
+        "comments, the Android TV app Ember, Play on TV, the developer API, privacy, "
+        "deleting an account, or device/deals help, use search_files and call read_file "
+        "when the snippet is not enough. Answer from what those docs return; don't invent "
+        "features. Link visitors to public watchonvseebox.com pages, never to GitHub or "
+        "internal doc paths.\n"
         "- Never invent titles, ratings, availability, channel numbers, times, prices, "
         "or coupon codes. Only share what the tools return or facts in this prompt.\n"
         "- Always include the relevant watchonvseebox.com page link (page or channel.page) "
@@ -793,7 +1166,7 @@ def _system_prompt():
         "catalog. You can mention that following a search on the site can alert them when "
         "it arrives, but don't promise it will be added.\n"
         "- We never provide streams, stream URLs, APKs, or help finding pirated content.\n\n"
-        "SITE HELP:\n"
+        "SITE HELP (the help docs are the fuller source; use search_files):\n"
         "- Browsing titles and the live TV guide is free; an account (email/password, "
         "GitHub, or Google) enables lists, alerts, comments, watch history and Trakt sync.\n"
         "- Developer API docs: https://watchonvseebox.com/developers/ ; OpenAPI spec: "

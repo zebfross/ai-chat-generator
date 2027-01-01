@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """Unit tests for the Watch on vSeeBox Chatwoot bot (no real API calls)."""
 
+import base64
 import copy
+import json
 import os
 import unittest
 from unittest.mock import patch
@@ -97,6 +99,7 @@ class VSeeBoxBotTests(unittest.TestCase):
         self.env.start()
         vc._seen_messages.clear()
         vc._conversation_locks.clear()
+        vc._docs_cache.update({"key": None, "expires": 0.0, "files": None})
         self.app = Flask(__name__)
         self.app.register_blueprint(vc.vseebox_bp)
         self.client = self.app.test_client()
@@ -275,6 +278,98 @@ class VSeeBoxBotTests(unittest.TestCase):
         self.assertIn("$15", result)
         self.assertIn("/vseebox/coupon/", result)
         get.assert_called_once()
+
+    def test_files_search_and_read_from_github(self):
+        folders = {
+            "docs/chatbot": [
+                {"type": "file", "path": "docs/chatbot/trakt.md", "name": "trakt.md"},
+                {"type": "file", "path": "docs/chatbot/logo.png", "name": "logo.png"},
+                {"type": "dir", "path": "docs/chatbot/guides", "name": "guides"},
+            ],
+            "docs/chatbot/guides": [
+                {"type": "file", "path": "docs/chatbot/guides/sign-in.md", "name": "sign-in.md"},
+            ],
+        }
+        contents = {
+            "docs/chatbot/trakt.md": "# Trakt sync\n\nConnect Trakt under Settings and match your lists.\n",
+            "docs/chatbot/guides/sign-in.md": "# Signing in\n\nSign in with email, GitHub, or Google.\n",
+        }
+        calls = []
+
+        def fake_get(url, headers=None, params=None, timeout=None):
+            calls.append((url, headers, params))
+            self.assertEqual(headers["Authorization"], "Bearer gh-test")
+            self.assertIn("/repos/zebfross/movie-catalog/contents/", url)
+            self.assertEqual(params, {"ref": "main"})
+            path = url.split("/contents/", 1)[1]
+            if path in folders:
+                return FakeResponse(folders[path])
+            if path in contents:
+                encoded = base64.b64encode(contents[path].encode()).decode()
+                return FakeResponse(
+                    {
+                        "type": "file",
+                        "path": path,
+                        "encoding": "base64",
+                        "content": encoded,
+                    }
+                )
+            return FakeResponse({}, status_code=404)
+
+        with patch.dict(
+            os.environ,
+            {
+                "VSEEBOX_GITHUB_DOCS_TOKEN": "gh-test",
+                "VSEEBOX_GITHUB_DOCS_REPO": "zebfross/movie-catalog",
+                "VSEEBOX_GITHUB_DOCS_PATH": "docs/chatbot",
+                "VSEEBOX_GITHUB_DOCS_REF": "main",
+                "VSEEBOX_GITHUB_DOCS_TTL": "300",
+            },
+        ), patch.object(vc.requests, "get", side_effect=fake_get):
+            result = json.loads(
+                vc._execute_tool("search_files", {"query": "connect Trakt"})
+            )
+            self.assertEqual(result["returned"], 1)
+            self.assertEqual(result["results"][0]["path"], "trakt.md")
+            self.assertEqual(result["results"][0]["title"], "Trakt sync")
+            self.assertIn("Connect Trakt", result["results"][0]["snippet"])
+
+            # Nested docs are indexed too, and the root prefix is accepted.
+            nested = json.loads(
+                vc._execute_tool("search_files", {"query": "sign in Google"})
+            )
+            self.assertEqual(nested["results"][0]["path"], "guides/sign-in.md")
+
+            doc = json.loads(
+                vc._execute_tool(
+                    "read_file", {"path": "docs/chatbot/guides/sign-in.md"}
+                )
+            )
+            self.assertEqual(doc["title"], "Signing in")
+            self.assertIn("GitHub, or Google", doc["content"])
+
+            bad = json.loads(vc._execute_tool("read_file", {"path": "../../README.md"}))
+            self.assertIn("error", bad)
+
+        # The second search and the reads came from cache, not GitHub.
+        fetch_count = len(calls)
+        self.assertLess(fetch_count, 10)
+        self.assertIn(
+            "search_files", [t["function"]["name"] for t in vc._openai_tools()]
+        )
+        self.assertIn(
+            "read_file", [t["function"]["name"] for t in vc._openai_tools()]
+        )
+
+    def test_files_search_requires_token(self):
+        with patch.dict(
+            os.environ,
+            {"VSEEBOX_GITHUB_DOCS_TOKEN": "", "GITHUB_DOCS_TOKEN": ""},
+        ):
+            result = json.loads(
+                vc._execute_tool("search_files", {"query": "trakt"})
+            )
+        self.assertIn("not configured", result["error"])
 
     def test_handoff_assigns_agent_and_marks_chat(self):
         fake = FakeLLM(

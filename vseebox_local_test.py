@@ -78,6 +78,8 @@ PAGE = """<!doctype html>
     <button type="button">What channel is CNN right now?</button>
     <button type="button">How much is the vSeeBox and is there a coupon?</button>
     <button type="button">What are a few good new movies?</button>
+    <button type="button">How do I connect Trakt?</button>
+    <button type="button">How do I install the TV app?</button>
     <button type="button">I need to talk to a human about my account.</button>
   </div>
   <div id="log"><div class="msg note">Try one of the suggestions or ask anything about vSeeBox. Tool calls appear in the terminal running this script.</div></div>
