@@ -381,7 +381,7 @@ TOOLS = [
         "description": (
             "Search the curated Watch on vSeeBox help docs. Use for questions "
             "about how the site works, accounts and sign-in, lists, alerts, watch "
-            "history, Trakt sync, comments, the Android TV app Ember, Play on TV, "
+            "history, Trakt sync, comments, the Watch on vSeeBox Android TV app, Play on TV, "
             "the developer API, privacy, deleting an account, and vSeeBox device "
             "or deals pages. Do not use for movie/show catalog lookups or live TV "
             "schedules; use search_titles, live_now, and the other data tools for "
@@ -1151,7 +1151,7 @@ def _system_prompt():
         "channel_schedule for a channel's upcoming programs; sports_games for games and "
         "their channels; get_vseebox_offer for price/coupon questions.\n"
         "- For how the site works, accounts/sign-in, lists, alerts, watch history, Trakt, "
-        "comments, the Android TV app Ember, Play on TV, the developer API, privacy, "
+        "comments, the Watch on vSeeBox Android TV app, Play on TV, the developer API, privacy, "
         "deleting an account, or device/deals help, use search_files and call read_file "
         "when the snippet is not enough. Answer from what those docs return; don't invent "
         "features. Link visitors to public watchonvseebox.com pages, never to GitHub or "
